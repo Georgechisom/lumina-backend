@@ -24,6 +24,11 @@ import {
   getContractStorageEntries,
   getActivityRollups,
   getRollupConsistency,
+  getAccountSigners,
+  getSponsoredAccounts,
+  getContractsPage,
+  getSharedWasmContracts,
+  getTransactionsByLedger,
 } from './db';
 import { getOperationsByAsset, searchTransactions } from './search';
 import { getTopAccountsByActivity } from './topAccounts';
@@ -617,59 +622,54 @@ test('SQL snapshot: getTableCountEstimateOrExact filtered whereClause', async ()
   verifySqlSnapshot('getTableCountEstimateOrExact_filtered', q.sql, q.params);
 });
 
-// ─── Account Liquidity Pools SQL Snapshots (#633) ────────────────────────────
+// ─── Account signers, sponsorships and contracts (#634, #635, #637, #638) ────
 
-test('SQL snapshot: getAccountLiquidityPoolsFromDb default', async () => {
+test('SQL snapshot: getAccountSigners default query', async () => {
   const { pool, getLastQuery } = fakePool();
-  const account = 'GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFSHONUCEOASW7QC7OX2H';
-  await getAccountLiquidityPoolsFromDb(pool, 'mainnet', account, 20, null);
+  await getAccountSigners(pool, 'mainnet', 'GACCOUNT');
   const q = getLastQuery();
-  assert.deepEqual(q.params, ['mainnet', account, 20]);
-  assert.doesNotMatch(q.sql, /mainnet|GBRPYHIL/);
-  assert.match(q.sql, /\blp\.network\s*=\s*\$1/);
-  assert.doesNotMatch(q.sql, /\bOFFSET\b/i);
-  verifySqlSnapshot('getAccountLiquidityPoolsFromDb_default', q.sql, q.params);
+  assert.deepEqual(q.params, ['mainnet', 'GACCOUNT']);
+  assert.doesNotMatch(q.sql, /mainnet|GACCOUNT/);
+  assert.match(q.sql, /\bnetwork\s*=\s*\$1\b/);
+  verifySqlSnapshot('getAccountSigners_default', q.sql, q.params);
 });
 
-test('SQL snapshot: getAccountLiquidityPoolsFromDb forward cursor', async () => {
+test('SQL snapshot: getSponsoredAccounts default query', async () => {
   const { pool, getLastQuery } = fakePool();
-  const account = 'GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFSHONUCEOASW7QC7OX2H';
-  const cursor = encodeCursor('liquidityPools', ['1000.0000000', 'pool-abc']);
-  await getAccountLiquidityPoolsFromDb(pool, 'mainnet', account, 20, cursor);
+  await getSponsoredAccounts(pool, 'mainnet', 'GSPONSOR', 25);
   const q = getLastQuery();
-  assert.deepEqual(q.params, ['mainnet', account, '1000.0000000', 'pool-abc', 20]);
-  assert.doesNotMatch(q.sql, /mainnet|GBRPYHIL|pool-abc|1000\.0000000/);
-  assert.match(q.sql, /\blp\.network\s*=\s*\$1/);
-  assert.match(q.sql, /\(total_shares,\s*pool_id\)\s*<\s*\(\$3::numeric,\s*\$4::text\)/);
-  assert.doesNotMatch(q.sql, /\bOFFSET\b/i);
-  verifySqlSnapshot('getAccountLiquidityPoolsFromDb_forward', q.sql, q.params);
+  assert.deepEqual(q.params, ['GSPONSOR', 'mainnet', 25]);
+  assert.doesNotMatch(q.sql, /mainnet|GSPONSOR/);
+  assert.match(q.sql, /\bs\.network\s*=\s*\$2\b/);
+  verifySqlSnapshot('getSponsoredAccounts_default', q.sql, q.params);
 });
 
-// ─── Sponsored Accounts Page SQL Snapshots (#636) ────────────────────────────
-
-test('SQL snapshot: getSponsoredAccountsPage default', async () => {
+test('SQL snapshot: getContractsPage default query', async () => {
   const { pool, getLastQuery } = fakePool();
-  const sponsor = 'GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFSHONUCEOASW7QC7OX2H';
-  await getSponsoredAccountsPage(pool, 'mainnet', sponsor, 20);
+  await getContractsPage(pool, 'mainnet', 20);
   const q = getLastQuery();
-  assert.deepEqual(q.params, [sponsor, 'mainnet', 20]);
-  assert.doesNotMatch(q.sql, /mainnet|GBRPYHIL/);
-  assert.match(q.sql, /\bs\.network\s*=\s*\$2/);
-  assert.doesNotMatch(q.sql, /\bOFFSET\b/i);
-  verifySqlSnapshot('getSponsoredAccountsPage_default', q.sql, q.params);
+  assert.deepEqual(q.params, ['mainnet', 20]);
+  assert.doesNotMatch(q.sql, /mainnet/);
+  assert.match(q.sql, /\bnetwork\s*=\s*\$1\b/);
+  verifySqlSnapshot('getContractsPage_default', q.sql, q.params);
 });
 
-test('SQL snapshot: getSponsoredAccountsPage forward cursor', async () => {
+test('SQL snapshot: getContractsPage with cursor', async () => {
   const { pool, getLastQuery } = fakePool();
-  const sponsor = 'GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFSHONUCEOASW7QC7OX2H';
-  const afterAddr = 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN';
-  const cursor = encodeCursor('sponsoredAccountsPage', [afterAddr]);
-  await getSponsoredAccountsPage(pool, 'mainnet', sponsor, 20, cursor);
+  await getContractsPage(pool, 'mainnet', 20, encodeCursor('contractsPage', [500, 'CCONTRACT']));
   const q = getLastQuery();
-  assert.deepEqual(q.params, [sponsor, 'mainnet', afterAddr, 20]);
-  assert.doesNotMatch(q.sql, /mainnet|GBRPYHIL|GA5ZSEJY/);
-  assert.match(q.sql, /\bs\.network\s*=\s*\$2/);
-  assert.match(q.sql, /\(a\.address\)\s*>\s*\(\$3::text\)/);
-  assert.doesNotMatch(q.sql, /\bOFFSET\b/i);
-  verifySqlSnapshot('getSponsoredAccountsPage_forward', q.sql, q.params);
+  assert.deepEqual(q.params, ['mainnet', 500, 'CCONTRACT', 20]);
+  assert.doesNotMatch(q.sql, /mainnet|CCONTRACT/);
+  assert.match(q.sql, /\bnetwork\s*=\s*\$1\b/);
+  verifySqlSnapshot('getContractsPage_cursor', q.sql, q.params);
+});
+
+test('SQL snapshot: getSharedWasmContracts default query', async () => {
+  const { pool, getLastQuery } = fakePool();
+  await getSharedWasmContracts(pool, 'mainnet', 'abc123', 'CEXCLUDED', 10);
+  const q = getLastQuery();
+  assert.deepEqual(q.params, ['mainnet', 'abc123', 'CEXCLUDED', 10]);
+  assert.doesNotMatch(q.sql, /mainnet|abc123|CEXCLUDED/);
+  assert.match(q.sql, /\bnetwork\s*=\s*\$1\b/);
+  verifySqlSnapshot('getSharedWasmContracts_default', q.sql, q.params);
 });
