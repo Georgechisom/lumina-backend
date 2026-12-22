@@ -116,6 +116,30 @@ interface WebhookDeliveryRow {
 export const DEFAULT_MAX_RETRIES = 5;
 export const DEFAULT_RETRY_BASE_MS = 1000;
 export const DEAD_LETTER_THRESHOLD = 3;
+/**
+ * Exactly the event types the dispatcher can send (#576).
+ *
+ * `dispatchWebhookEvent` is driven from the PostgreSQL notifier, whose payload
+ * carries `kind` as the event type, and the notifier only ever emits `ledger`
+ * and `events`. Publishing this list from the same module keeps the catalogue
+ * honest: adding a notifier kind without extending this array leaves the new
+ * type undiscoverable, and a filter naming a type that is absent from here is
+ * rejected outright rather than silently matching nothing.
+ */
+export interface WebhookEventType {
+  type: string;
+  description: string;
+}
+export const WEBHOOK_EVENT_TYPES: readonly WebhookEventType[] = [
+  {
+    type: 'ledger',
+    description: 'A ledger was indexed. The payload carries the ledger summary the notifier published.',
+  },
+  {
+    type: 'events',
+    description: 'Contract events emitted in an indexed ledger. The payload carries the decoded event batch.',
+  },
+];
 
 export type DnsLookupFn = (hostname: string) => Promise<Array<{ address: string; family: number }>>;
 
@@ -284,6 +308,20 @@ export function signPayload(secret: string, payload: string): string {
   return createHmac('sha256', secret).update(payload).digest('hex');
 }
 
+export function validateWebhookFilter(filter: WebhookFilter): void {
+  // #576: reject eventTypes filters that name a type the dispatcher can never
+  // send, so a registration cannot look configured while matching nothing.
+  if (filter.eventTypes) {
+    const known = WEBHOOK_EVENT_TYPES.map((entry) => entry.type);
+    for (const requested of filter.eventTypes) {
+      if (!known.includes(requested)) {
+        throw new WebhookValidationError(
+          `Unknown webhook event type: ${requested}. Known types: ${known.join(', ')}`
+        );
+      }
+    }
+  }
+}
 function matchesFilter(filter: WebhookFilter, event: WebhookEvent): boolean {
   if (filter.eventTypes && filter.eventTypes.length > 0) {
     if (!filter.eventTypes.includes(event.type)) return false;
@@ -339,6 +377,7 @@ export async function registerWebhook(
   const id = randomUUID();
   const network = (input.network ?? 'mainnet').toLowerCase();
   const filter = input.filter ?? {};
+  validateWebhookFilter(filter);
 
   const { rows } = await pool.query<WebhookRegistrationRow>(
     `INSERT INTO webhook_registrations (id, api_key_id, network, url, secret_ciphertext, filter)
@@ -449,7 +488,7 @@ export async function deliverToWebhook(
   row: WebhookRegistrationRow,
   event: WebhookEvent,
   deps: WebhookDispatchDeps = {}
-): Promise<'delivered' | 'failed' | 'dead_lettered'> {
+): Promise<{ outcome: 'delivered' | 'failed' | 'dead_lettered'; httpStatus: number | null }> {
   const fetchFn = deps.fetchFn ?? fetch;
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const maxRetries = deps.maxRetries ?? DEFAULT_MAX_RETRIES;
@@ -571,6 +610,129 @@ export async function deliverToWebhook(
     log.error({ id: row.id, failureCount: nextFailures }, 'webhook disabled after repeated failures');
   }
   return 'dead_lettered';
+}
+
+/**
+ * Pause, resume, or edit the filter of an existing webhook (#573).
+ *
+ * Only the owning API key may patch its registration. Validation matches
+ * creation: a new URL runs through the same SSRF/private-network checks, and a
+ * replaced filter is validated against WEBHOOK_EVENT_TYPES. Pausing flips
+ * `active` to false, which dispatch already excludes, so the secret, delivery
+ * history and failure counters are preserved instead of destroyed by a delete.
+ */
+export async function updateWebhook(
+  pool: Pick<Pool, 'query'>,
+  input: {
+    apiKeyId: number;
+    id: string;
+    url?: string;
+    active?: boolean;
+    filter?: WebhookFilter;
+  },
+  deps: { lookup?: DnsLookupFn } = {}
+): Promise<WebhookRegistration | null> {
+  const existing = await pool.query<WebhookRegistrationRow>(
+    `SELECT id, api_key_id, network, url, secret_ciphertext, filter, active, failure_count, last_delivery_at, created_at
+     FROM webhook_registrations
+     WHERE id = $1 AND api_key_id = $2`,
+    [input.id, input.apiKeyId]
+  );
+  const row = existing.rows[0];
+  if (!row) return null;
+  const url = input.url !== undefined ? await validateWebhookUrl(input.url, deps.lookup) : row.url;
+  const filter =
+    input.filter !== undefined ? (validateWebhookFilter(input.filter), input.filter) : row.filter ?? {};
+  const active = input.active !== undefined ? input.active : row.active;
+  const { rows } = await pool.query<WebhookRegistrationRow>(
+    `UPDATE webhook_registrations
+     SET url = $3, filter = $4::jsonb, active = $5
+     WHERE id = $1 AND api_key_id = $2
+     RETURNING id, api_key_id, network, url, secret_ciphertext, filter, active, failure_count, last_delivery_at, created_at`,
+    [input.id, input.apiKeyId, url, JSON.stringify(filter), active]
+  );
+  const updated = mapRegistration(rows[0] ?? row);
+  log.info({ id: updated.id, apiKeyId: updated.apiKeyId, active: updated.active }, 'webhook updated');
+  return updated;
+}
+
+/**
+ * Rotate the signing secret of an existing webhook (#575).
+ *
+ * Only the owning API key may rotate. A fresh secret is generated, encrypted
+ * with the same at-rest scheme as registration, and returned exactly once —
+ * list and delivery responses keep excluding it. The rotation takes effect on
+ * the next delivery: the stored ciphertext replaces the previous one, so the
+ * old secret stops signing immediately and cannot verify a payload signed
+ * afterwards. Deliveries already signed with the old secret remain verifiable
+ * by receivers that captured the signature at delivery time.
+ */
+export async function rotateWebhookSecret(
+  pool: Pick<Pool, 'query'>,
+  input: { apiKeyId: number; id: string },
+  deps: { encryptionKey?: string } = {}
+): Promise<{ webhook: WebhookRegistration; secret: string } | null> {
+  const existing = await pool.query<WebhookRegistrationRow>(
+    `SELECT id, api_key_id, network, url, secret_ciphertext, filter, active, failure_count, last_delivery_at, created_at
+     FROM webhook_registrations
+     WHERE id = $1 AND api_key_id = $2`,
+    [input.id, input.apiKeyId]
+  );
+  const row = existing.rows[0];
+  if (!row) return null;
+  const secret = randomBytes(32).toString('hex');
+  const secretCiphertext = encryptWebhookSecret(secret, deps.encryptionKey);
+  const { rows } = await pool.query<WebhookRegistrationRow>(
+    `UPDATE webhook_registrations
+     SET secret_ciphertext = $3
+     WHERE id = $1 AND api_key_id = $2
+     RETURNING id, api_key_id, network, url, secret_ciphertext, filter, active, failure_count, last_delivery_at, created_at`,
+    [input.id, input.apiKeyId, secretCiphertext]
+  );
+  const webhook = mapRegistration(rows[0] ?? row);
+  log.info({ id: webhook.id, apiKeyId: webhook.apiKeyId }, 'webhook secret rotated');
+  return { webhook, secret };
+}
+
+export interface WebhookTestResult {
+  outcome: 'delivered' | 'failed' | 'dead_lettered';
+  httpStatus: number | null;
+}
+
+/**
+ * Deliver a signed synthetic event to one registration (#574).
+ *
+ * The receiver's HTTP status is surfaced to the caller, and the attempt is
+ * recorded in webhook_deliveries with the reserved `webhook.test` event type,
+ * so it appears in the delivery list exactly like a real delivery. The URL is
+ * re-validated through the same SSRF checks used for live delivery, and the
+ * webhook must belong to the requesting API key.
+ */
+export async function sendTestWebhook(
+  pool: Pick<Pool, 'query'>,
+  input: { apiKeyId: number; id: string },
+  deps: WebhookDispatchDeps = {}
+): Promise<WebhookTestResult | null> {
+  const existing = await pool.query<WebhookRegistrationRow>(
+    `SELECT id, api_key_id, network, url, secret_ciphertext, filter, active, failure_count, last_delivery_at, created_at
+     FROM webhook_registrations
+     WHERE id = $1 AND api_key_id = $2`,
+    [input.id, input.apiKeyId]
+  );
+  const row = existing.rows[0];
+  if (!row) return null;
+  const result = await deliverToWebhook(
+    pool,
+    row,
+    {
+      type: 'webhook.test',
+      network: row.network,
+      data: { test: true, webhookId: row.id, sentAt: new Date().toISOString() },
+      timestamp: new Date(),
+    },
+    deps
+  );
+  return { outcome: result.outcome, httpStatus: result.httpStatus };
 }
 
 export async function dispatchWebhookEvent(
