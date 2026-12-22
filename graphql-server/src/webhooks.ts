@@ -515,7 +515,7 @@ export async function deliverToWebhook(
       `UPDATE webhook_registrations SET active = FALSE, failure_count = failure_count + 1 WHERE id = $1`,
       [row.id]
     );
-    return 'dead_lettered';
+    return { outcome: 'dead_lettered', httpStatus: null };
   }
 
   const secret = decryptWebhookSecret(row.secret_ciphertext, deps.encryptionKey);
@@ -553,7 +553,7 @@ export async function deliverToWebhook(
            WHERE id = $1`,
           [row.id]
         );
-        return 'delivered';
+        return { outcome: 'delivered', httpStatus: response.status };
       }
 
       lastStatus = response.status;
@@ -609,7 +609,7 @@ export async function deliverToWebhook(
   if (disable) {
     log.error({ id: row.id, failureCount: nextFailures }, 'webhook disabled after repeated failures');
   }
-  return 'dead_lettered';
+  return { outcome: 'dead_lettered', httpStatus: lastStatus };
 }
 
 /**
@@ -776,6 +776,9 @@ export function createWebhooksRouter(pool: Pool): Router {
     return caller.keyId;
   }
 
+  router.get('/event-types', async (_req, res) => {
+    res.json({ eventTypes: WEBHOOK_EVENT_TYPES });
+  });
   router.get('/', async (_req, res) => {
     const apiKeyId = requireApiKeyId(res);
     if (apiKeyId === null) return;
@@ -836,6 +839,55 @@ export function createWebhooksRouter(pool: Pool): Router {
     }
   });
 
+  router.patch('/:id', async (req, res) => {
+    const apiKeyId = requireApiKeyId(res);
+    if (apiKeyId === null) return;
+    const body = (req.body ?? {}) as { url?: string; active?: boolean; filter?: WebhookFilter };
+    if (body.active !== undefined && typeof body.active !== 'boolean') {
+      res.status(400).json({ error: 'active must be a boolean' });
+      return;
+    }
+    if (body.url !== undefined && (typeof body.url !== 'string' || !body.url.trim())) {
+      res.status(400).json({ error: 'url must be a non-empty string when provided' });
+      return;
+    }
+    try {
+      const webhook = await updateWebhook(pool, {
+        apiKeyId, id: req.params.id, url: body.url, active: body.active, filter: body.filter,
+      });
+      if (!webhook) { res.status(404).json({ error: 'Webhook not found' }); return; }
+      res.json({ webhook });
+    } catch (err) {
+      if (err instanceof WebhookValidationError) { res.status(err.status).json({ error: err.message }); return; }
+      log.error({ err: err instanceof Error ? err.message : err }, 'failed to update webhook');
+      res.status(500).json({ error: 'Failed to update webhook' });
+    }
+  });
+  router.post('/:id/test', async (req, res) => {
+    const apiKeyId = requireApiKeyId(res);
+    if (apiKeyId === null) return;
+    try {
+      const result = await sendTestWebhook(pool, { apiKeyId, id: req.params.id });
+      if (!result) { res.status(404).json({ error: 'Webhook not found' }); return; }
+      res.json({ test: result });
+    } catch (err) {
+      if (err instanceof WebhookValidationError) { res.status(err.status).json({ error: err.message }); return; }
+      log.error({ err: err instanceof Error ? err.message : err }, 'failed to send webhook test');
+      res.status(500).json({ error: 'Failed to send webhook test' });
+    }
+  });
+  router.post('/:id/rotate', async (req, res) => {
+    const apiKeyId = requireApiKeyId(res);
+    if (apiKeyId === null) return;
+    try {
+      const rotated = await rotateWebhookSecret(pool, { apiKeyId, id: req.params.id });
+      if (!rotated) { res.status(404).json({ error: 'Webhook not found' }); return; }
+      res.json({ webhook: rotated.webhook, secret: rotated.secret });
+    } catch (err) {
+      log.error({ err: err instanceof Error ? err.message : err }, 'failed to rotate webhook secret');
+      res.status(500).json({ error: 'Failed to rotate webhook secret' });
+    }
+  });
   router.get('/deliveries', async (req, res) => {
     const apiKeyId = requireApiKeyId(res);
     if (apiKeyId === null) return;
